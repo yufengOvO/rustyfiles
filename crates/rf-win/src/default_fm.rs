@@ -236,15 +236,54 @@ pub fn open_place_in_explorer(arg: &str) -> bool {
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
+    let before = visible_cabinets();
     crate::shell::ensure_com();
     // Pass our foreground right on to Explorer before delegating through the out-of-process `opennewwindow` verb: a short-lived
     // `Folder\shell\open` process has no window of its own, and without this Explorer opens Control Panel behind the active window.
     // SAFETY: the strings outlive the call; `info` is set up as the API asks.
-    unsafe {
+    let ok = unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteExW(&mut info)
     }
-    .is_ok()
+    .is_ok();
+    if ok {
+        ensure_new_cabinet_in_front(&before);
+    }
+    ok
+}
+
+fn visible_cabinets() -> Vec<isize> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+    use windows::core::BOOL;
+    unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
+        if unsafe { IsWindowVisible(h) }.as_bool() && crate::look::target::class_of(h) == "CabinetWClass" {
+            let out = unsafe { &mut *(l.0 as *mut Vec<isize>) };
+            out.push(h.0 as isize);
+        }
+        BOOL(1)
+    }
+    let mut out = Vec::new();
+    // SAFETY: `cb` only writes to `out`, which lives for the duration of `EnumWindows`.
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+/// Waits briefly for the newly opened Explorer / Control Panel window to appear and brings it to the front if Windows still
+/// placed it behind the active window (when `AllowSetForegroundWindow` was refused under the default `ForegroundLockTimeout`).
+fn ensure_new_cabinet_in_front(before: &[isize]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while std::time::Instant::now() < deadline {
+        if let Some(hwnd) = visible_cabinets().into_iter().find(|h| !before.contains(h)) {
+            if !crate::window::is_foreground(hwnd) {
+                crate::window::bring_to_front_quietly(hwnd);
+            }
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 /// Whether `arg` names a place of the shell rather than a path (`::{CLSID}...`, `shell:...`).
