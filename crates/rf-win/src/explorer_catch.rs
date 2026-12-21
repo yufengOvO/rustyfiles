@@ -11,7 +11,7 @@
 //! is opening Explorer ([`quiet_for`]).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetMessageW, KillTimer, MSG, OBJID_WINDOW, PostMessageW, SW_HIDE, SW_SHOW, SetTimer, ShowWindow,
+    DispatchMessageW, EVENT_OBJECT_SHOW, GA_ROOT, GetAncestor, GetMessageW, IsWindow, KillTimer, MSG, OBJID_WINDOW, PostMessageW, SW_HIDE, SetTimer, ShowWindow,
     TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_CLOSE, WM_TIMER,
 };
 
@@ -46,10 +46,39 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
+fn quiet_file() -> PathBuf {
+    std::env::temp_dir().join("rustyfiles-explorer-quiet.txt")
+}
+
+fn read_quiet_until(path: &Path) -> u64 {
+    std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn write_quiet_until(path: &Path, until: u64) {
+    let deadline = read_quiet_until(path).max(until);
+    let _ = std::fs::write(path, deadline.to_string());
+}
+
+fn is_quiet_at(in_proc: &AtomicU64, path: &Path, now: u64) -> bool {
+    if now < in_proc.load(Ordering::Relaxed) {
+        return true;
+    }
+    let shared = read_quiet_until(path);
+    if now < shared {
+        in_proc.fetch_max(shared, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
 /// Leaves the Explorer windows that appear in the next `d` alone: rustyfiles is opening Explorer itself (a place it hands back,
-/// "Open in File Explorer").
+/// "Open in File Explorer"). Also shared through a small temp file so a short-lived `Folder\shell\open` child process that hands
+/// Control Panel back to Explorer silences the long-running background process holding the WinEvent hook.
 pub fn quiet_for(d: Duration) {
-    QUIET_UNTIL.store(now_ms() + d.as_millis() as u64, Ordering::Relaxed);
+    let add = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+    let until = now_ms().saturating_add(add);
+    QUIET_UNTIL.fetch_max(until, Ordering::Relaxed);
+    write_quiet_until(&quiet_file(), until);
 }
 
 /// Switches the taking over on or off. The first switch on starts the watching thread; `found` is called (on that thread) for
@@ -86,7 +115,7 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
     if !SEEN.with(|s| s.borrow_mut().insert(key)) {
         return;
     }
-    if now_ms() < QUIET_UNTIL.load(Ordering::Relaxed) {
+    if is_quiet_at(&QUIET_UNTIL, &quiet_file(), now_ms()) {
         return;
     }
     // Hidden at once, while it is read (issue 781: it was seen for about 750 ms before it closed; hidden here, about 18 ms). The
@@ -97,10 +126,11 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
     WAITING.with(|w| w.borrow_mut().push((key, Instant::now())));
 }
 
-/// Shows again a window that was hidden while it was read and is not taken over.
+/// Shows again a window that was hidden while it was read and is not taken over, bringing it back to the front so hiding it does
+/// not leave Control Panel or This PC buried behind the previous window.
 fn give_back(key: isize) {
-    unsafe {
-        let _ = ShowWindow(HWND(key as *mut _), SW_SHOW);
+    if unsafe { IsWindow(Some(HWND(key as *mut _))) }.as_bool() {
+        crate::window::bring_to_front_quietly(key);
     }
 }
 
@@ -195,5 +225,22 @@ mod tests {
         assert_eq!(args_for(&c(r"C:\Downloads", None)), vec![std::ffi::OsString::from(r"C:\Downloads")]);
         // (a selection outside the folder, as a search's would be: the folder)
         assert_eq!(args_for(&c(r"C:\Downloads", Some(r"D:\x\a.zip"))), vec![std::ffi::OsString::from(r"C:\Downloads")]);
+    }
+
+    #[test]
+    fn quiet_window_crosses_processes_through_the_shared_file() {
+        let path = std::env::temp_dir().join(format!("rf-quiet-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let hook_until = AtomicU64::new(0);
+        assert!(!is_quiet_at(&hook_until, &path, 1_000));
+        // a short-lived handover child writes the shared deadline
+        write_quiet_until(&path, 6_000);
+        assert!(is_quiet_at(&hook_until, &path, 3_000));
+        assert_eq!(hook_until.load(Ordering::Relaxed), 6_000);
+        // a shorter deadline must not cut short an existing longer one
+        write_quiet_until(&path, 4_000);
+        assert_eq!(read_quiet_until(&path), 6_000);
+        assert!(!is_quiet_at(&hook_until, &path, 6_000));
+        let _ = std::fs::remove_file(&path);
     }
 }

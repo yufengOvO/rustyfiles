@@ -225,6 +225,7 @@ pub fn should_forward_to_explorer(arg: &str) -> bool {
 /// rustyfiles never called.
 pub fn open_place_in_explorer(arg: &str) -> bool {
     use windows::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
     use windows::core::{PCWSTR, w};
     let file = crate::wide::wide(arg.trim().trim_matches('"'));
     let mut info = SHELLEXECUTEINFOW {
@@ -232,12 +233,18 @@ pub fn open_place_in_explorer(arg: &str) -> bool {
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: w!("opennewwindow"),
         lpFile: PCWSTR(file.as_ptr()),
-        nShow: windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL.0,
+        nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
     crate::shell::ensure_com();
+    // Pass our foreground right on to Explorer before delegating through the out-of-process `opennewwindow` verb: a short-lived
+    // `Folder\shell\open` process has no window of its own, and without this Explorer opens Control Panel behind the active window.
     // SAFETY: the strings outlive the call; `info` is set up as the API asks.
-    unsafe { ShellExecuteExW(&mut info) }.is_ok()
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        ShellExecuteExW(&mut info)
+    }
+    .is_ok()
 }
 
 /// Whether `arg` names a place of the shell rather than a path (`::{CLSID}...`, `shell:...`).
